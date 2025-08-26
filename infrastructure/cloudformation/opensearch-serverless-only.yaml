@@ -1,0 +1,147 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'OpenSearch Serverless Collection for Congressional Bills (without OSI pipeline)'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: 'dev'
+    AllowedValues: ['dev', 'staging', 'prod']
+    Description: 'Environment name'
+
+  ProjectName:
+    Type: String
+    Default: 'bills-ingestion'
+    Description: 'Project name for tagging'
+
+  Owner:
+    Type: String
+    Default: 'demcom-team'
+    Description: 'Project owner for tagging'
+
+Resources:
+  # Security Policy for OpenSearch Serverless (must be created first)
+  OpenSearchSecurityPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub '${Environment}-bills-security-policy'
+      Type: encryption
+      Description: 'Encryption policy for congressional bills collection'
+      Policy: !Sub |
+        {
+          "Rules": [
+            {
+              "ResourceType": "collection",
+              "Resource": ["collection/${Environment}-congressional-bills"]
+            }
+          ],
+          "AWSOwnedKey": true
+        }
+
+  # Network Policy for OpenSearch Serverless
+  OpenSearchNetworkPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub '${Environment}-bills-network-policy'
+      Type: network
+      Description: 'Network policy for congressional bills collection'
+      Policy: !Sub |
+        [
+          {
+            "Rules": [
+              {
+                "ResourceType": "collection",
+                "Resource": ["collection/${Environment}-congressional-bills"]
+              },
+              {
+                "ResourceType": "dashboard",
+                "Resource": ["collection/${Environment}-congressional-bills"]
+              }
+            ],
+            "AllowFromPublic": true
+          }
+        ]
+
+  # OpenSearch Serverless Collection
+  OpenSearchCollection:
+    Type: AWS::OpenSearchServerless::Collection
+    DependsOn:
+      - OpenSearchSecurityPolicy
+      - OpenSearchNetworkPolicy
+    Properties:
+      Name: !Sub '${Environment}-congressional-bills'
+      Type: VECTORSEARCH
+      Description: 'Congressional bills vector search collection'
+      StandbyReplicas: DISABLED # Cost optimization for dev
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-congressional-bills'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Component
+          Value: 'search'
+        - Key: Purpose
+          Value: 'congressional-bills-vector-search'
+
+  # Data Access Policy for OpenSearch Serverless
+  OpenSearchDataAccessPolicy:
+    Type: AWS::OpenSearchServerless::AccessPolicy
+    DependsOn: OpenSearchCollection
+    Properties:
+      Name: !Sub '${Environment}-bills-data-access-policy'
+      Type: data
+      Description: 'Data access policy for congressional bills collection'
+      Policy: !Sub |
+        [
+          {
+            "Rules": [
+              {
+                "ResourceType": "collection",
+                "Resource": ["collection/${Environment}-congressional-bills"],
+                "Permission": [
+                  "aoss:CreateCollectionItems",
+                  "aoss:DeleteCollectionItems", 
+                  "aoss:UpdateCollectionItems",
+                  "aoss:DescribeCollectionItems"
+                ]
+              },
+              {
+                "ResourceType": "index",
+                "Resource": ["index/${Environment}-congressional-bills/*"],
+                "Permission": [
+                  "aoss:CreateIndex",
+                  "aoss:DeleteIndex",
+                  "aoss:UpdateIndex",
+                  "aoss:DescribeIndex",
+                  "aoss:ReadDocument",
+                  "aoss:WriteDocument"
+                ]
+              }
+            ],
+            "Principal": [
+              "arn:aws:iam::${AWS::AccountId}:role/${Environment}-bills-lambda-execution-role"
+            ]
+          }
+        ]
+
+Outputs:
+  OpenSearchCollectionEndpoint:
+    Description: 'OpenSearch Serverless collection endpoint'
+    Value: !GetAtt OpenSearchCollection.CollectionEndpoint
+    Export:
+      Name: !Sub '${Environment}-opensearch-collection-endpoint'
+
+  OpenSearchCollectionArn:
+    Description: 'OpenSearch Serverless collection ARN'
+    Value: !GetAtt OpenSearchCollection.Arn
+    Export:
+      Name: !Sub '${Environment}-opensearch-collection-arn'
+
+  OpenSearchCollectionDashboardsUrl:
+    Description: 'OpenSearch Dashboards URL for the collection'
+    Value: !GetAtt OpenSearchCollection.DashboardEndpoint
+    Export:
+      Name: !Sub '${Environment}-opensearch-dashboards-url'

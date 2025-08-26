@@ -1,0 +1,267 @@
+{
+  "settings": {
+    "index": {
+      "number_of_shards": 3,
+      "number_of_replicas": 2,
+      "knn": true,
+      "knn.algo_param.ef_search": 100,
+      "analysis": {
+        "analyzer": {
+          "congress_analyzer": {
+            "type": "custom",
+            "tokenizer": "standard",
+            "filter": ["lowercase", "stop", "porter_stem"]
+          }
+        }
+      }
+    }
+  },
+  "mappings": {
+    "properties": {
+      "bill_id": {
+        "type": "keyword"
+      },
+      "congress": {
+        "type": "integer"
+      },
+      "bill_type": {
+        "type": "keyword"
+      },
+      "bill_number": {
+        "type": "integer"
+      },
+      "version": {
+        "type": "keyword"
+      },
+      "chamber": {
+        "type": "keyword"
+      },
+      
+      "title": {
+        "type": "text",
+        "analyzer": "congress_analyzer",
+        "fields": {
+          "keyword": {
+            "type": "keyword"
+          }
+        }
+      },
+      "summary": {
+        "type": "text",
+        "analyzer": "congress_analyzer"
+      },
+      "full_text": {
+        "type": "text",
+        "analyzer": "congress_analyzer",
+        "index_options": "offsets"
+      },
+      
+      "title_vector": {
+        "type": "knn_vector",
+        "dimension": 1536,
+        "method": {
+          "name": "hnsw",
+          "space_type": "cosinesimil",
+          "engine": "nmslib",
+          "parameters": {
+            "ef_construction": 256,
+            "m": 16
+          }
+        }
+      },
+      "summary_vector": {
+        "type": "knn_vector",
+        "dimension": 1536,
+        "method": {
+          "name": "hnsw",
+          "space_type": "cosinesimil",
+          "engine": "nmslib"
+        }
+      },
+      "content_vector": {
+        "type": "knn_vector",
+        "dimension": 1536,
+        "method": {
+          "name": "hnsw",
+          "space_type": "cosinesimil",
+          "engine": "nmslib"
+        }
+      },
+      
+      "text_chunks": {
+        "type": "nested",
+        "properties": {
+          "chunk_id": {
+            "type": "integer"
+          },
+          "chunk_text": {
+            "type": "text",
+            "analyzer": "congress_analyzer"
+          },
+          "chunk_vector": {
+            "type": "knn_vector",
+            "dimension": 1536,
+            "method": {
+              "name": "hnsw",
+              "space_type": "cosinesimil",
+              "engine": "nmslib"
+            }
+          },
+          "section": {
+            "type": "keyword"
+          },
+          "start_char": {
+            "type": "integer"
+          },
+          "end_char": {
+            "type": "integer"
+          }
+        }
+      },
+      
+      "committees": {
+        "type": "nested",
+        "properties": {
+          "committee_id": {
+            "type": "keyword"
+          },
+          "committee_name": {
+            "type": "text",
+            "fields": {
+              "keyword": {
+                "type": "keyword"
+              }
+            }
+          },
+          "activity": {
+            "type": "keyword"
+          },
+          "activity_date": {
+            "type": "date"
+          }
+        }
+      },
+      
+      "sponsor": {
+        "properties": {
+          "bioguide_id": {
+            "type": "keyword"
+          },
+          "name": {
+            "type": "text",
+            "fields": {
+              "keyword": {
+                "type": "keyword"
+              }
+            }
+          },
+          "party": {
+            "type": "keyword"
+          },
+          "state": {
+            "type": "keyword"
+          }
+        }
+      },
+      "cosponsors": {
+        "type": "nested",
+        "properties": {
+          "bioguide_id": {
+            "type": "keyword"
+          },
+          "name": {
+            "type": "text",
+            "fields": {
+              "keyword": {
+                "type": "keyword"
+              }
+            }
+          },
+          "party": {
+            "type": "keyword"
+          },
+          "state": {
+            "type": "keyword"
+          },
+          "date_cosponsored": {
+            "type": "date"
+          }
+        }
+      },
+      
+      "status": {
+        "type": "keyword"
+      },
+      "latest_action": {
+        "properties": {
+          "action_date": {
+            "type": "date"
+          },
+          "action_text": {
+            "type": "text"
+          },
+          "action_type": {
+            "type": "keyword"
+          }
+        }
+      },
+      "actions": {
+        "type": "nested",
+        "properties": {
+          "action_date": {
+            "type": "date"
+          },
+          "action_text": {
+            "type": "text"
+          },
+          "action_code": {
+            "type": "keyword"
+          },
+          "chamber": {
+            "type": "keyword"
+          }
+        }
+      },
+      
+      "introduced_date": {
+        "type": "date"
+      },
+      "enacted_date": {
+        "type": "date"
+      },
+      "page_count": {
+        "type": "integer"
+      },
+      "word_count": {
+        "type": "integer"
+      },
+      "policy_area": {
+        "type": "keyword"
+      },
+      "subjects": {
+        "type": "keyword"
+      },
+      
+      "s3_paths": {
+        "properties": {
+          "xml": {
+            "type": "keyword"
+          },
+          "pdf": {
+            "type": "keyword"
+          },
+          "html": {
+            "type": "keyword"
+          }
+        }
+      },
+      
+      "indexed_at": {
+        "type": "date"
+      },
+      "last_updated": {
+        "type": "date"
+      }
+    }
+  }
+}

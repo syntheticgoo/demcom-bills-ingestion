@@ -1,0 +1,254 @@
+{
+  "Comment": "Congressional Bills S3 Vectors Ingestion Pipeline",
+  "StartAt": "ValidateInput",
+  "States": {
+    "ValidateInput": {
+      "Type": "Pass",
+      "Comment": "Validate and prepare input data",
+      "Parameters": {
+        "billKey.$": "$.key",
+        "metadata.$": "$.metadata",
+        "sources.$": "$.sources",
+        "timestamp.$": "$$.State.EnteredTime"
+      },
+      "Next": "ParseXML"
+    },
+    
+    "ParseXML": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${XMLParserLambdaArn}",
+        "Payload": {
+          "key.$": "$.billKey",
+          "metadata.$": "$.metadata",
+          "sources.$": "$.sources"
+        }
+      },
+      "ResultPath": "$.parseResult",
+      "ResultSelector": {
+        "success.$": "$.Payload.success",
+        "billKey.$": "$.Payload.billKey",
+        "parsedBill.$": "$.Payload.parsedBill",
+        "error.$": "$.Payload.error"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 3,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "HandleParsingError",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "CheckParsingSuccess"
+    },
+    
+    "CheckParsingSuccess": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.parseResult.success",
+          "BooleanEquals": true,
+          "Next": "GenerateEmbeddings"
+        }
+      ],
+      "Default": "HandleParsingError"
+    },
+    
+    "GenerateEmbeddings": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${EmbeddingsGeneratorLambdaArn}",
+        "Payload": {
+          "key.$": "$.parseResult.billKey",
+          "metadata.$": "$.parseResult.parsedBill.metadata",
+          "content.$": "$.parseResult.parsedBill.content"
+        }
+      },
+      "ResultPath": "$.embeddingsResult",
+      "ResultSelector": {
+        "success.$": "$.Payload.success",
+        "billKey.$": "$.Payload.billKey",
+        "vectors.$": "$.Payload.vectors",
+        "error.$": "$.Payload.error"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "HandleEmbeddingsError",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "CheckEmbeddingsSuccess"
+    },
+    
+    "CheckEmbeddingsSuccess": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.embeddingsResult.success",
+          "BooleanEquals": true,
+          "Next": "StoreVectors"
+        }
+      ],
+      "Default": "HandleEmbeddingsError"
+    },
+    
+    "StoreVectors": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${VectorStorageLambdaArn}",
+        "Payload": {
+          "billKey.$": "$.embeddingsResult.billKey",
+          "vectors.$": "$.embeddingsResult.vectors"
+        }
+      },
+      "ResultPath": "$.storageResult",
+      "ResultSelector": {
+        "success.$": "$.Payload.success",
+        "billKey.$": "$.Payload.billKey",
+        "storedVectors.$": "$.Payload.storedVectors",
+        "error.$": "$.Payload.error"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "HandleStorageError",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "CheckStorageSuccess"
+    },
+    
+    "CheckStorageSuccess": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.storageResult.success",
+          "BooleanEquals": true,
+          "Next": "ProcessingSuccess"
+        }
+      ],
+      "Default": "HandleStorageError"
+    },
+    
+    "ProcessingSuccess": {
+      "Type": "Pass",
+      "Comment": "Bill successfully processed and stored in S3 vector index",
+      "Parameters": {
+        "status": "SUCCESS",
+        "billKey.$": "$.billKey",
+        "embeddingsGenerated.$": "$.embeddingsResult.vectors",
+        "vectorsStored.$": "$.storageResult.storedVectors",
+        "processingTime.$": "$.timestamp",
+        "completedTime.$": "$$.State.EnteredTime"
+      },
+      "Next": "SendSuccessNotification"
+    },
+    
+    "SendSuccessNotification": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${ProcessingNotificationTopicArn}",
+        "Subject": "Bill Processing Success",
+        "Message": {
+          "status": "SUCCESS",
+          "billKey.$": "$.billKey",
+          "vectorsStored.$": "$.vectorsStored",
+          "timestamp.$": "$.completedTime"
+        }
+      },
+      "ResultPath": null,
+      "End": true
+    },
+    
+    "HandleParsingError": {
+      "Type": "Pass",
+      "Comment": "Handle XML parsing error",
+      "Parameters": {
+        "status": "ERROR",
+        "stage": "XML_PARSING",
+        "billKey.$": "$.billKey",
+        "error.$": "$.parseResult.error",
+        "timestamp.$": "$$.State.EnteredTime"
+      },
+      "Next": "SendErrorNotification"
+    },
+    
+    "HandleEmbeddingsError": {
+      "Type": "Pass",
+      "Comment": "Handle embeddings generation error",
+      "Parameters": {
+        "status": "ERROR",
+        "stage": "EMBEDDINGS_GENERATION",
+        "billKey.$": "$.billKey",
+        "error.$": "$.embeddingsResult.error",
+        "timestamp.$": "$$.State.EnteredTime"
+      },
+      "Next": "SendErrorNotification"
+    },
+    
+    "HandleStorageError": {
+      "Type": "Pass",
+      "Comment": "Handle vector storage error",
+      "Parameters": {
+        "status": "ERROR",
+        "stage": "VECTOR_STORAGE",
+        "billKey.$": "$.billKey",
+        "error.$": "$.storageResult.error",
+        "timestamp.$": "$$.State.EnteredTime"
+      },
+      "Next": "SendErrorNotification"
+    },
+    
+    "SendErrorNotification": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${ProcessingNotificationTopicArn}",
+        "Subject": "Bill Processing Error",
+        "Message": {
+          "status.$": "$.status",
+          "stage.$": "$.stage",
+          "billKey.$": "$.billKey",
+          "error.$": "$.error",
+          "timestamp.$": "$.timestamp"
+        }
+      },
+      "ResultPath": null,
+      "Next": "ProcessingFailed"
+    },
+    
+    "ProcessingFailed": {
+      "Type": "Fail",
+      "Comment": "Bill processing failed",
+      "Cause": "Failed to process bill through ingestion pipeline"
+    }
+  }
+}

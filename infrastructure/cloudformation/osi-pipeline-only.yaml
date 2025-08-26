@@ -1,0 +1,137 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'OSI Pipeline for S3 Vectors to OpenSearch Serverless Integration'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: 'dev'
+    AllowedValues: ['dev', 'staging', 'prod']
+    Description: 'Environment name'
+    
+  VectorBucketArn:
+    Type: String
+    Description: 'ARN of the S3 vector bucket to sync from'
+    
+  VectorIndexName:
+    Type: String
+    Default: 'congressional-bills'
+    Description: 'Name of the S3 vector index to sync'
+    
+  ProjectName:
+    Type: String
+    Default: 'bills-ingestion'
+    Description: 'Project name for tagging'
+
+  Owner:
+    Type: String
+    Default: 'demcom-team'
+    Description: 'Project owner for tagging'
+
+  OpenSearchCollectionEndpoint:
+    Type: String
+    Description: 'OpenSearch Serverless collection endpoint'
+    Default: 'https://37yjezazn193wl2mprbh.us-east-1.aoss.amazonaws.com'
+
+Resources:
+  # IAM Role for OSI Pipeline
+  OSIPipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-bills-osi-pipeline-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: osis-pipelines.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: OSIPipelinePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3vectors:GetVectors
+                  - s3vectors:ListVectors
+                  - s3vectors:QueryVectors
+                  - s3vectors:GetVectorIndex
+                  - s3vectors:ListVectorIndexes
+                Resource: 
+                  - !Sub '${VectorBucketArn}/*'
+                  - !Sub '${VectorBucketArn}/index/${VectorIndexName}*'
+              - Effect: Allow
+                Action:
+                  - aoss:APIAccessAll
+                Resource: !Sub 'arn:aws:aoss:${AWS::Region}:${AWS::AccountId}:collection/${Environment}-congressional-bills'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                Resource: '*'
+
+  # CloudWatch Log Group for OSI Pipeline
+  OSIPipelineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/vendedlogs/osis/${Environment}-s3-vectors-to-opensearch'
+      RetentionInDays: 14
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-osi-pipeline-logs'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # OSI Pipeline for S3 Vectors to OpenSearch
+  OSIPipeline:
+    Type: AWS::OSIS::Pipeline
+    DependsOn: 
+      - OSIPipelineRole
+      - OSIPipelineLogGroup
+    Properties:
+      PipelineName: !Sub '${Environment}-s3-vectors-to-opensearch'
+      MinUnits: 1
+      MaxUnits: 4
+      PipelineConfigurationBody: !Sub |
+        version: "2"
+        s3-vectors-to-opensearch-pipeline:
+          source:
+            s3_vectors:
+              vector_index_arn: "${VectorBucketArn}/index/${VectorIndexName}"
+              aws:
+                region: "${AWS::Region}"
+                sts_role_arn: "${OSIPipelineRole.Arn}"
+          processor:
+            - date:
+                from_time_received: true
+                destination: "@timestamp"
+          sink:
+            - opensearch:
+                hosts: ["${OpenSearchCollectionEndpoint}"]
+                index: "congressional-bills-v1"
+                aws:
+                  serverless: true
+                  region: "${AWS::Region}"
+                  sts_role_arn: "${OSIPipelineRole.Arn}"
+      LogPublishingOptions:
+        IsLoggingEnabled: true
+        CloudWatchLogDestination:
+          LogGroup: !Sub '/aws/vendedlogs/osis/${Environment}-s3-vectors-to-opensearch'
+
+Outputs:
+  OSIPipelineArn:
+    Description: 'OSI Pipeline ARN for S3 vectors sync'
+    Value: !GetAtt OSIPipeline.PipelineArn
+    Export:
+      Name: !Sub '${Environment}-osi-pipeline-arn'
+
+  OSIPipelineRole:
+    Description: 'OSI Pipeline service role ARN'
+    Value: !GetAtt OSIPipelineRole.Arn
+    Export:
+      Name: !Sub '${Environment}-osi-pipeline-role'

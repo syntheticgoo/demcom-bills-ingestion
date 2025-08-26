@@ -1,0 +1,630 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Congressional Bills S3 Vectors Ingestion Service Infrastructure'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: 'dev'
+    AllowedValues: ['dev', 'staging', 'prod']
+    Description: 'Environment name'
+  
+  VectorBucketName:
+    Type: String
+    Default: 'bills'
+    Description: 'Name of the existing S3 Vector bucket'
+  
+  VectorIndexName:
+    Type: String
+    Default: 'congressional-bills'
+    Description: 'Name of the existing S3 Vector index'
+  
+  EmbeddingDimensions:
+    Type: Number
+    Default: 1536
+    Description: 'Dimensions for Titan V2 embeddings'
+
+  ProjectName:
+    Type: String
+    Default: 'bills-ingestion'
+    Description: 'Project name for tagging'
+
+  Owner:
+    Type: String
+    Default: 'demcom-team'
+    Description: 'Project owner for tagging'
+  
+  OpenSearchCollectionEndpoint:
+    Type: String
+    Default: ''
+    Description: 'OpenSearch Serverless collection endpoint (from opensearch-integration-stack)'
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: "Environment Configuration"
+        Parameters:
+          - Environment
+          - ProjectName
+          - Owner
+      - Label:
+          default: "S3 Vector Configuration" 
+        Parameters:
+          - VectorBucketName
+          - VectorIndexName
+          - EmbeddingDimensions
+      - Label:
+          default: "OpenSearch Configuration"
+        Parameters:
+          - OpenSearchCollectionEndpoint
+
+Resources:
+  # S3 Bucket for raw XML data storage
+  RawDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${Environment}-bills-raw-data-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldVersions
+            Status: Enabled
+            NoncurrentVersionExpirationInDays: 30
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-bills-raw-data'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Component
+          Value: 'storage'
+        - Key: Purpose
+          Value: 'gpo-xml-bills-storage'
+        - Key: LinearTicket
+          Value: 'DEM-381'
+        - Key: CostCenter
+          Value: 'infrastructure'
+  
+  # SNS Topic for processing notifications
+  ProcessingNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${Environment}-bills-processing-notifications'
+      DisplayName: 'Bills Processing Notifications'
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-bills-notifications'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Component
+          Value: 'notification'
+        - Key: Purpose
+          Value: 'processing-status-alerts'
+        - Key: LinearTicket
+          Value: 'DEM-381'
+        - Key: CostCenter
+          Value: 'infrastructure'
+  
+  # IAM Role for Lambda functions
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-bills-lambda-execution-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: BillsProcessingPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:aws:s3:::${RawDataBucket}/*'
+                  - !Sub 'arn:aws:s3:::${RawDataBucket}'
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource: 
+                  - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/amazon.titan-embed-text-v2:0'
+              - Effect: Allow
+                Action:
+                  - s3vectors:PutVectors
+                  - s3vectors:GetVectors
+                  - s3vectors:QueryVectors
+                  - s3vectors:DeleteVectors
+                Resource: 
+                  - !Sub 'arn:aws:s3vectors:${AWS::Region}:${AWS::AccountId}:bucket/${VectorBucketName}/index/${VectorIndexName}*'
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref ProcessingNotificationTopic
+              - Effect: Allow
+                Action:
+                  - states:StartExecution
+                Resource: !Sub 'arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${Environment}-bill-processing-workflow'
+              - Effect: Allow
+                Action:
+                  - aoss:APIAccessAll
+                Resource: '*'
+  
+  # IAM Role for Step Functions
+  StepFunctionExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-bills-stepfunction-execution-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StepFunctionExecutionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: 
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${Environment}-bills-xml-parser'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${Environment}-bills-embeddings-generator'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${Environment}-bills-vector-storage'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${Environment}-bills-vector-sync'
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref ProcessingNotificationTopic
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+
+  # Lambda Functions
+  XMLParserLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${Environment}-bills-xml-parser'
+      Runtime: nodejs18.x
+      Handler: handler.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          exports.handler = async (event) => {
+            console.log('XML Parser placeholder');
+            return { statusCode: 200, body: 'XML Parser not yet deployed' };
+          };
+      Timeout: 900
+      MemorySize: 1024
+      Environment:
+        Variables:
+          RAW_DATA_BUCKET: !Ref RawDataBucket
+
+  XmlParserLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${Environment}-bills-xml-parser'
+      Runtime: nodejs18.x
+      Handler: handler.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          exports.handler = async (event) => {
+            console.log('XML Parser placeholder');
+            return { statusCode: 200, body: 'XML Parser not yet deployed' };
+          };
+      Timeout: 900
+      MemorySize: 1024
+      Environment:
+        Variables:
+          AWS_REGION: !Ref AWS::Region
+  EmbeddingsGeneratorLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${Environment}-bills-embeddings-generator'
+      Runtime: nodejs18.x
+      Handler: handler.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          exports.handler = async (event) => {
+            console.log('Embeddings Generator placeholder');
+            return { statusCode: 200, body: 'Embeddings Generator not yet deployed' };
+          };
+      Timeout: 900
+      MemorySize: 2048
+      Environment:
+        Variables:
+          EMBEDDING_DIMENSIONS: !Ref EmbeddingDimensions
+
+  VectorStorageLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${Environment}-bills-vector-storage'
+      Runtime: nodejs18.x
+      Handler: handler.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          exports.handler = async (event) => {
+            console.log('Vector Storage placeholder');
+            return { statusCode: 200, body: 'Vector Storage not yet deployed' };
+          };
+      Timeout: 900
+      MemorySize: 1024
+      Environment:
+        Variables:
+          VECTOR_BUCKET_NAME: !Ref VectorBucketName
+          VECTOR_INDEX_NAME: !Ref VectorIndexName
+
+  VectorSyncLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${Environment}-bills-vector-sync'
+      Runtime: nodejs18.x
+      Handler: handler.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          exports.handler = async (event) => {
+            console.log('Vector Sync placeholder');
+            return { statusCode: 200, body: 'Vector Sync not yet deployed' };
+          };
+      Timeout: 900
+      MemorySize: 1024
+      Environment:
+        Variables:
+          VECTOR_BUCKET_NAME: !Ref VectorBucketName
+          VECTOR_INDEX_NAME: !Ref VectorIndexName
+          OPENSEARCH_ENDPOINT: !Ref OpenSearchCollectionEndpoint
+          OPENSEARCH_INDEX: 'congressional-bills-v1'
+
+  BatchOrchestratorLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${Environment}-bills-batch-orchestrator'
+      Runtime: nodejs18.x
+      Handler: handler.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          exports.handler = async (event) => {
+            console.log('Batch Orchestrator placeholder');
+            return { statusCode: 200, body: 'Batch Orchestrator not yet deployed' };
+          };
+      Timeout: 900
+      MemorySize: 512
+      Environment:
+        Variables:
+          STEP_FUNCTION_ARN: !Sub 'arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${Environment}-bill-processing-workflow'
+          RAW_DATA_BUCKET: !Ref RawDataBucket
+
+  # Step Functions State Machine
+  BillProcessingStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub '${Environment}-bill-processing-workflow'
+      RoleArn: !GetAtt StepFunctionExecutionRole.Arn
+      DefinitionString: !Sub |
+        {
+          "Comment": "Congressional Bills S3 Vectors Ingestion Pipeline",
+          "StartAt": "ValidateInput",
+          "States": {
+            "ValidateInput": {
+              "Type": "Pass",
+              "Comment": "Validate and prepare input data",
+              "Parameters": {
+                "billKey.$": "$.key",
+                "metadata.$": "$.metadata",
+                "sources.$": "$.sources",
+                "timestamp.$": "$$.State.EnteredTime"
+              },
+              "Next": "ParseXML"
+            },
+            "ParseXML": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${XmlParserLambda}",
+                "Payload": {
+                  "key.$": "$.billKey",
+                  "metadata.$": "$.metadata",
+                  "sources.$": "$.sources"
+                }
+              },
+              "ResultPath": "$.parseResult",
+              "ResultSelector": {
+                "success.$": "$.Payload.success",
+                "billKey.$": "$.Payload.billKey",
+                "parsedBill.$": "$.Payload.parsedBill",
+                "error.$": "$.Payload.error"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 5,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Next": "HandleParsingError",
+                  "ResultPath": "$.error"
+                }
+              ],
+              "Next": "CheckParsingSuccess"
+            },
+            "CheckParsingSuccess": {
+              "Type": "Choice",
+              "Choices": [
+                {
+                  "Variable": "$.parseResult.success",
+                  "BooleanEquals": true,
+                  "Next": "GenerateEmbeddings"
+                }
+              ],
+              "Default": "HandleParsingError"
+            },
+            "GenerateEmbeddings": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${EmbeddingsGeneratorLambda}",
+                "Payload": {
+                  "key.$": "$.parseResult.billKey",
+                  "metadata.$": "$.parseResult.parsedBill.metadata",
+                  "content.$": "$.parseResult.parsedBill.content"
+                }
+              },
+              "ResultPath": "$.embeddingsResult",
+              "ResultSelector": {
+                "success.$": "$.Payload.success",
+                "billKey.$": "$.Payload.billKey",
+                "vectors.$": "$.Payload.vectors",
+                "error.$": "$.Payload.error"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 5,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Next": "HandleEmbeddingsError",
+                  "ResultPath": "$.error"
+                }
+              ],
+              "Next": "CheckEmbeddingsSuccess"
+            },
+            "CheckEmbeddingsSuccess": {
+              "Type": "Choice",
+              "Choices": [
+                {
+                  "Variable": "$.embeddingsResult.success",
+                  "BooleanEquals": true,
+                  "Next": "StoreVectors"
+                }
+              ],
+              "Default": "HandleEmbeddingsError"
+            },
+            "StoreVectors": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${VectorStorageLambda}",
+                "Payload": {
+                  "billKey.$": "$.embeddingsResult.billKey",
+                  "vectors.$": "$.embeddingsResult.vectors"
+                }
+              },
+              "ResultPath": "$.storageResult",
+              "ResultSelector": {
+                "success.$": "$.Payload.success",
+                "billKey.$": "$.Payload.billKey",
+                "storedVectors.$": "$.Payload.storedVectors",
+                "error.$": "$.Payload.error"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 10,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Next": "HandleStorageError",
+                  "ResultPath": "$.error"
+                }
+              ],
+              "Next": "SyncToOpenSearch"
+            },
+            "SyncToOpenSearch": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${VectorSyncLambda}",
+                "Payload": {
+                  "billKeys.$": "States.Array($.storageResult.billKey)",
+                  "batchSize": 1
+                }
+              },
+              "ResultPath": "$.syncResult",
+              "ResultSelector": {
+                "success.$": "$.Payload.success",
+                "syncedVectors.$": "$.Payload.syncedVectors",
+                "error.$": "$.Payload.errors[0]"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 5,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Next": "ProcessingSuccess",
+                  "ResultPath": "$.syncError",
+                  "Comment": "Continue even if sync fails"
+                }
+              ],
+              "Next": "ProcessingSuccess"
+            },
+            "ProcessingSuccess": {
+              "Type": "Pass",
+              "Comment": "Bill successfully processed and stored in S3 vector index with OpenSearch sync",
+              "Parameters": {
+                "status": "SUCCESS",
+                "billKey.$": "$.billKey",
+                "vectorsStored.$": "$.storageResult.storedVectors",
+                "vectorsSynced.$": "$.syncResult.syncedVectors",
+                "completedTime.$": "$$.State.EnteredTime"
+              },
+              "End": true
+            },
+            "HandleParsingError": {
+              "Type": "Pass",
+              "Comment": "Handle XML parsing error",
+              "Parameters": {
+                "status": "ERROR",
+                "stage": "XML_PARSING",
+                "billKey.$": "$.billKey",
+                "error.$": "$.parseResult.error"
+              },
+              "Next": "ProcessingFailed"
+            },
+            "HandleEmbeddingsError": {
+              "Type": "Pass",
+              "Comment": "Handle embeddings generation error",
+              "Parameters": {
+                "status": "ERROR",
+                "stage": "EMBEDDINGS_GENERATION",
+                "billKey.$": "$.billKey",
+                "error.$": "$.embeddingsResult.error"
+              },
+              "Next": "ProcessingFailed"
+            },
+            "HandleStorageError": {
+              "Type": "Pass",
+              "Comment": "Handle vector storage error",
+              "Parameters": {
+                "status": "ERROR",
+                "stage": "VECTOR_STORAGE", 
+                "billKey.$": "$.billKey",
+                "error.$": "$.storageResult.error"
+              },
+              "Next": "ProcessingFailed"
+            },
+            "ProcessingFailed": {
+              "Type": "Fail",
+              "Comment": "Bill processing failed"
+            }
+          }
+        }
+
+  # EventBridge Rule for scheduled batch processing
+  BatchProcessingSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${Environment}-bills-batch-processing-schedule'
+      Description: 'Trigger batch processing of 119th Congress bills'
+      ScheduleExpression: 'rate(24 hours)' # Run daily
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt BatchOrchestratorLambda.Arn
+          Id: 'BatchOrchestratorTarget'
+
+  # EventBridge Rule for scheduled vector sync
+  VectorSyncSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${Environment}-bills-vector-sync-schedule'
+      Description: 'Trigger vector sync from S3 to OpenSearch'
+      ScheduleExpression: 'rate(6 hours)' # Run every 6 hours
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt VectorSyncLambda.Arn
+          Id: 'VectorSyncTarget'
+          Input: '{"batchSize": 100}'
+
+  # Permission for EventBridge to invoke Lambda
+  BatchProcessingSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BatchOrchestratorLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt BatchProcessingSchedule.Arn
+
+  # Permission for EventBridge to invoke Vector Sync Lambda
+  VectorSyncSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref VectorSyncLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt VectorSyncSchedule.Arn
+
+Outputs:
+  RawDataBucketName:
+    Description: 'S3 bucket for raw bill XML data'
+    Value: !Ref RawDataBucket
+    Export:
+      Name: !Sub '${Environment}-bills-raw-data-bucket'
+
+  StateMachineArn:
+    Description: 'Step Functions state machine ARN'
+    Value: !Ref BillProcessingStateMachine
+    Export:
+      Name: !Sub '${Environment}-bills-processing-state-machine'
+
+  ProcessingNotificationTopicArn:
+    Description: 'SNS topic for processing notifications'
+    Value: !Ref ProcessingNotificationTopic
+    Export:
+      Name: !Sub '${Environment}-bills-notification-topic'
+
+  LambdaExecutionRoleArn:
+    Description: 'IAM role for Lambda functions'
+    Value: !GetAtt LambdaExecutionRole.Arn
+    Export:
+      Name: !Sub '${Environment}-bills-lambda-role'

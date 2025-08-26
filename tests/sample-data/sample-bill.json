@@ -1,0 +1,18 @@
+{
+  "key": "hr1-119",
+  "metadata": {
+    "congress": 119,
+    "billType": "hr",
+    "billNumber": 1,
+    "title": "For the People Act of 2025",
+    "sponsor": "Rep. John Lewis",
+    "introducedDate": "2025-01-01",
+    "policyArea": "Government Operations and Politics",
+    "chamber": "House"
+  },
+  "content": {
+    "fullText": "To expand Americans' access to the ballot box, reduce the influence of big money in politics, strengthen ethics rules for public servants, and implement other anti-corruption measures for the purpose of fortifying our democracy, and for other purposes. Be it enacted by the Senate and House of Representatives of the United States of America in Congress assembled, This Act may be cited as the 'For the People Act of 2025'. The Congress finds the following: (1) The right of citizens of the United States to vote is a fundamental right of citizenship. (2) It is the responsibility of the States to ensure the ability of all eligible citizens to participate in democratic elections. (3) Discriminatory and unnecessary restrictions on voting have been used to prevent citizens from exercising this fundamental right.",
+    "summary": "This bill addresses voter access, election integrity, election security, political spending, and ethics for the three branches of government. Specifically, the bill expands voter registration and voting access and limits removing voters from voter rolls.",
+    "constitutionalAuthorityStatement": "Congress has the power to regulate federal elections under Article I, Section 4 of the Constitution."
+  }
+}

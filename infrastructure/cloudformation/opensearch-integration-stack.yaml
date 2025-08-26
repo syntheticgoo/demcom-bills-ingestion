@@ -1,0 +1,252 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'OpenSearch Serverless and OSI Pipeline for S3 Vectors Integration'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: 'dev'
+    AllowedValues: ['dev', 'staging', 'prod']
+    Description: 'Environment name'
+    
+  VectorBucketArn:
+    Type: String
+    Description: 'ARN of the S3 vector bucket to sync from'
+    
+  VectorIndexName:
+    Type: String
+    Default: 'congressional-bills'
+    Description: 'Name of the S3 vector index to sync'
+    
+  ProjectName:
+    Type: String
+    Default: 'bills-ingestion'
+    Description: 'Project name for tagging'
+
+  Owner:
+    Type: String
+    Default: 'demcom-team'
+    Description: 'Project owner for tagging'
+
+Resources:
+  # OpenSearch Serverless Collection
+  OpenSearchCollection:
+    Type: AWS::OpenSearchServerless::Collection
+    DependsOn:
+      - OpenSearchSecurityPolicy
+      - OpenSearchNetworkPolicy
+    Properties:
+      Name: !Sub '${Environment}-congressional-bills'
+      Type: VECTORSEARCH
+      Description: 'Congressional bills vector search collection'
+      StandbyReplicas: DISABLED # Cost optimization for dev
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-congressional-bills'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Component
+          Value: 'search'
+        - Key: Purpose
+          Value: 'congressional-bills-vector-search'
+
+  # Security Policy for OpenSearch Serverless
+  OpenSearchSecurityPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub '${Environment}-bills-security-policy'
+      Type: encryption
+      Description: 'Encryption policy for congressional bills collection'
+      Policy: !Sub |
+        {
+          "Rules": [
+            {
+              "ResourceType": "collection",
+              "Resource": ["collection/${Environment}-congressional-bills"]
+            }
+          ],
+          "AWSOwnedKey": true
+        }
+
+  # Network Policy for OpenSearch Serverless
+  OpenSearchNetworkPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub '${Environment}-bills-network-policy'
+      Type: network
+      Description: 'Network policy for congressional bills collection'
+      Policy: !Sub |
+        [
+          {
+            "Rules": [
+              {
+                "ResourceType": "collection",
+                "Resource": ["collection/${Environment}-congressional-bills"]
+              },
+              {
+                "ResourceType": "dashboard",
+                "Resource": ["collection/${Environment}-congressional-bills"]
+              }
+            ],
+            "AllowFromPublic": true
+          }
+        ]
+
+  # Data Access Policy for OpenSearch Serverless
+  OpenSearchDataAccessPolicy:
+    Type: AWS::OpenSearchServerless::AccessPolicy
+    Properties:
+      Name: !Sub '${Environment}-bills-data-access-policy'
+      Type: data
+      Description: 'Data access policy for congressional bills collection'
+      Policy: !Sub |
+        [
+          {
+            "Rules": [
+              {
+                "ResourceType": "collection",
+                "Resource": ["collection/${Environment}-congressional-bills"],
+                "Permission": [
+                  "aoss:CreateCollectionItems",
+                  "aoss:DeleteCollectionItems", 
+                  "aoss:UpdateCollectionItems",
+                  "aoss:DescribeCollectionItems"
+                ]
+              },
+              {
+                "ResourceType": "index",
+                "Resource": ["index/${Environment}-congressional-bills/*"],
+                "Permission": [
+                  "aoss:CreateIndex",
+                  "aoss:DeleteIndex",
+                  "aoss:UpdateIndex",
+                  "aoss:DescribeIndex",
+                  "aoss:ReadDocument",
+                  "aoss:WriteDocument"
+                ]
+              }
+            ],
+            "Principal": [
+              "arn:aws:iam::${AWS::AccountId}:role/${Environment}-bills-lambda-execution-role",
+              "arn:aws:iam::${AWS::AccountId}:role/${Environment}-bills-osi-pipeline-role"
+            ]
+          }
+        ]
+
+  # IAM Role for OSI Pipeline
+  OSIPipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-bills-osi-pipeline-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: osis-pipelines.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: OSIPipelinePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3vectors:GetVectors
+                  - s3vectors:ListVectors
+                  - s3vectors:QueryVectors
+                  - s3vectors:GetVectorIndex
+                  - s3vectors:ListVectorIndexes
+                Resource: 
+                  - !Sub '${VectorBucketArn}/*'
+                  - !Sub '${VectorBucketArn}/index/${VectorIndexName}*'
+              - Effect: Allow
+                Action:
+                  - aoss:APIAccessAll
+                Resource: !Sub 'arn:aws:aoss:${AWS::Region}:${AWS::AccountId}:collection/${Environment}-congressional-bills'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                Resource: '*'
+
+  # OSI Pipeline for S3 Vectors to OpenSearch
+  OSIPipeline:
+    Type: AWS::OSIS::Pipeline
+    DependsOn: 
+      - OpenSearchCollection
+      - OSIPipelineRole
+    Properties:
+      PipelineName: !Sub '${Environment}-s3-vectors-to-opensearch'
+      MinUnits: 1
+      MaxUnits: 4
+      PipelineConfigurationBody: !Sub |
+        version: "2"
+        s3-vectors-to-opensearch-pipeline:
+          source:
+            s3_vectors:
+              vector_index_arn: "${VectorBucketArn}/index/${VectorIndexName}"
+              aws:
+                region: "${AWS::Region}"
+                sts_role_arn: "${OSIPipelineRole.Arn}"
+          processor:
+            - date:
+                from_time_received: true
+                destination: "@timestamp"
+          sink:
+            - opensearch:
+                hosts: ["${OpenSearchCollection.CollectionEndpoint}"]
+                index: "congressional-bills-v1"
+                aws:
+                  serverless: true
+                  region: "${AWS::Region}"
+                  sts_role_arn: "${OSIPipelineRole.Arn}"
+      LogPublishingOptions:
+        IsLoggingEnabled: true
+        CloudWatchLogDestination:
+          LogGroup: !Sub '/aws/vendedlogs/osis/${Environment}-s3-vectors-to-opensearch'
+
+  # CloudWatch Log Group for OSI Pipeline
+  OSIPipelineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/vendedlogs/osis/${Environment}-s3-vectors-to-opensearch'
+      RetentionInDays: 14
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-osi-pipeline-logs'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectName
+
+Outputs:
+  OpenSearchCollectionEndpoint:
+    Description: 'OpenSearch Serverless collection endpoint'
+    Value: !GetAtt OpenSearchCollection.CollectionEndpoint
+    Export:
+      Name: !Sub '${Environment}-opensearch-collection-endpoint'
+
+  OpenSearchCollectionArn:
+    Description: 'OpenSearch Serverless collection ARN'
+    Value: !GetAtt OpenSearchCollection.Arn
+    Export:
+      Name: !Sub '${Environment}-opensearch-collection-arn'
+
+  OSIPipelineArn:
+    Description: 'OSI Pipeline ARN for S3 vectors sync'
+    Value: !GetAtt OSIPipeline.PipelineArn
+    Export:
+      Name: !Sub '${Environment}-osi-pipeline-arn'
+
+  OSIPipelineRole:
+    Description: 'OSI Pipeline service role ARN'
+    Value: !GetAtt OSIPipelineRole.Arn
+    Export:
+      Name: !Sub '${Environment}-osi-pipeline-role'
